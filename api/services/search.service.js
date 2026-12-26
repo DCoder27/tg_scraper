@@ -1,3 +1,4 @@
+
 import { TelegramScraper } from "../../src/index.js";
 
 const scraper = new TelegramScraper({
@@ -5,111 +6,224 @@ const scraper = new TelegramScraper({
   minRequestIntervalMs: 1000,
 });
 
+function normalizeChannel(channel) {
+  return String(channel).replace(/^@/, "").toLowerCase();
+}
+
+function getPostKey(post, channel) {
+  if (post.messageId !== undefined && post.messageId !== null) {
+    return `${channel}:${post.messageId}`;
+  }
+
+  if (post.url) {
+    return `${channel}:${post.url}`;
+  }
+
+  throw new Error(`Cannot identify Telegram post in channel: ${channel}`);
+}
+
+function getChannelStatus(successfulSearches, errors, results) {
+  if (errors.length > 0 && successfulSearches > 0) {
+    return "partial";
+  }
+
+  if (errors.length > 0) {
+    return "failed";
+  }
+
+  return results.length > 0 ? "success" : "empty";
+}
+
 export async function executeSearch(input) {
-  const { channels, keywords, matchMode, maxPages, maxResults } = input;
+  const {
+    channels,
+    keywords,
+    matchMode = "any",
+    maxPages = 20,
+    maxResults = 100,
+  } = input;
 
   const startedAt = Date.now();
 
-  const allResults = new Map();
-  const channelSummaries = [];
-  const errors = [];
+  // Store each channel independently.
+  const channelReports = new Map();
+  const allErrors = [];
 
-  // Traverse every requested channel.
-  for (const channel of channels) {
-    const channelSummary = {
+  for (const channelInput of channels) {
+    const channel = normalizeChannel(channelInput);
+
+    const channelReport = {
       channel,
-      searchesPerformed: 0,
+      channelTitle: null,
+      status: "pending",
+
+      searches: [],
+
+      pagesFetched: 0,
+      telegramPostsSeen: 0,
       matchingPosts: 0,
-      status: "success",
+      durationMs: 0,
+
+      errors: [],
+      results: new Map(),
     };
-    const channelPostKeys = new Set();
 
-    // Search each keyword inside the current channel.
+    // Run each keyword search for this channel.
     for (const keyword of keywords) {
-      //   if (allResults.size >= maxResults) {
-      //     break;
-      //   }
-
+      // console.log("first")
       try {
-        // const remainingResults = maxResults - allResults.size;
-        const remainingResults = maxResults;
-
-        const searchResult = await scraper.searchChannel(channel, {
+        const searchResult = await scraper.hybridSearchChannel(channel, {
           query: keyword,
           keywords: [keyword],
           matchMode,
           maxPages,
-          maxResults: remainingResults,
+          maxResults,
+        });
+        // console.log(searchResult)
+
+        channelReport.channelTitle ||= searchResult.channelTitle;
+
+        // Record individual keyword search metrics.
+        channelReport.searches.push({
+          keyword,
+          pagesFetched: searchResult.pagesFetched,
+          telegramPostsSeen: searchResult.telegramPostsSeen,
+          matchingPosts: searchResult.matchingPosts,
+          stopReason: searchResult.stopReason,
+          durationMs: searchResult.durationMs,
         });
 
-        channelSummary.searchesPerformed++;
+        // Aggregate channel-level metrics.
+        channelReport.pagesFetched += searchResult.pagesFetched;
+        channelReport.telegramPostsSeen +=
+          searchResult.telegramPostsSeen;
+        channelReport.durationMs += searchResult.durationMs;
 
+        // Deduplicate posts across keyword searches.
         for (const post of searchResult.results) {
-          const key = `${post.channel}:${post.messageId}`;
-          channelPostKeys.add(key);
+          const key = getPostKey(post, channel);
 
-          if (allResults.has(key)) {
-            const existing = allResults.get(key);
+          const existing = channelReport.results.get(key);
 
+          if (existing) {
             existing.matchedKeywords = [
               ...new Set([
                 ...existing.matchedKeywords,
-                ...post.matchedKeywords,
+                ...(post.matchedKeywords ?? []),
+              ]),
+            ];
+
+            existing.searchedQueries = [
+              ...new Set([
+                ...existing.searchedQueries,
+                keyword,
               ]),
             ];
           } else {
-            allResults.set(key, post);
+            channelReport.results.set(key, {
+              ...post,
+
+              // Preserve backward compatibility.
+              searchedQuery: post.searchedQuery ?? keyword,
+
+              searchedQueries: [keyword],
+              matchedKeywords: [...(post.matchedKeywords ?? [])],
+            });
           }
         }
       } catch (error) {
-        channelSummary.status = "partial";
-
-        errors.push({
+        const errorEntry = {
           channel,
           keyword,
           message: error.message,
-        });
+        };
+
+        channelReport.errors.push(errorEntry);
+        allErrors.push(errorEntry);
       }
     }
 
-    channelSummary.matchingPosts = channelPostKeys.size;
+    // Convert Map into a sorted array.
+    const results = [...channelReport.results.values()].sort(
+      (a, b) =>
+        Date.parse(b.timestamp || 0) -
+        Date.parse(a.timestamp || 0),
+    );
 
-    channelSummaries.push(channelSummary);
+    channelReport.matchingPosts = results.length;
+
+    channelReport.status = getChannelStatus(
+      channelReport.searches.length,
+      channelReport.errors,
+      results,
+    );
+
+    channelReport.results = results;
+
+    channelReports.set(channel, channelReport);
   }
 
-  const results = [...allResults.values()]
-    .sort((a, b) => {
-      return Date.parse(b.timestamp || 0) - Date.parse(a.timestamp || 0);
-    })
-    .slice(0, maxResults);
+  // Convert channel Map into the unified output object.
+  const channelsOutput = Object.fromEntries(
+    [...channelReports.entries()].map(([channel, report]) => [
+      channel,
+      report,
+    ]),
+  );
 
-  for (const summary of channelSummaries) {
-    summary.matchingPosts = results.filter(
-      (post) => post.channel.toLowerCase() === summary.channel.toLowerCase(),
-    ).length;
+  const channelValues = [...channelReports.values()];
+
+  const totalSearches = channelValues.reduce(
+    (sum, item) => sum + item.searches.length,
+    0,
+  );
+
+  const totalPagesFetched = channelValues.reduce(
+    (sum, item) => sum + item.pagesFetched,
+    0,
+  );
+
+  const totalPostsSeen = channelValues.reduce(
+    (sum, item) => sum + item.telegramPostsSeen,
+    0,
+  );
+
+  const totalResults = channelValues.reduce(
+    (sum, item) => sum + item.matchingPosts,
+    0,
+  );
+
+  const successfulSearches = totalSearches;
+  const hasErrors = allErrors.length > 0;
+
+  let status = "empty";
+
+  if (hasErrors && successfulSearches > 0) {
+    status = "partial";
+  } else if (hasErrors) {
+    status = "error";
+  } else if (totalResults > 0) {
+    status = "success";
   }
 
   return {
-    status: errors.length
-      ? results.length
-        ? "partial"
-        : "error"
-      : results.length
-        ? "success"
-        : "empty",
+    status,
 
-    totalChannels: channels.length,
+    keywords,
+    matchMode,
+    maxPages,
+    maxResults,
+
+    totalChannels: channelReports.size,
     totalKeywords: keywords.length,
-    totalSearches: channelSummaries.reduce(
-      (sum, item) => sum + item.searchesPerformed,
-      0,
-    ),
+    totalSearches,
+    totalPagesFetched,
+    totalPostsSeen,
+    totalResults,
 
-    totalResults: results.length,
     durationMs: Date.now() - startedAt,
 
-    channels: channelSummaries,
-    errors,
-    results,
+    channels: channelsOutput,
+    errors: allErrors,
   };
 }

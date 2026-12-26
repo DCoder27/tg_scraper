@@ -1,4 +1,5 @@
 
+import { MultiChannelResponse } from "../src/channel-reposne.js";
 import { TelegramScraper } from "../src/index.js";
 
 const channel = process.argv[2];
@@ -25,17 +26,25 @@ const scraper = new TelegramScraper({
 
 console.log("Telegram query:", query);
 console.log("Local keywords:", keywords);
-
+const response=new MultiChannelResponse({
+  query,
+  keywords,
+  matchMode:"phrase",
+  maxPages:5,
+  maxResults:100
+})
 try {
-  const report = await scraper.searchChannel(channel, {
+  const report = await scraper.hybridSearchChannel(channel, {
     query,
     keywords,
-    matchMode: "any",
+    matchMode: "phrase",
     maxPages: 5,
     maxResults: 100
   });
 
-  console.log(JSON.stringify(report, null, 2));
+  response.addSearchResult(channel,keywords,report)
+  const finalReport=response.getResponse()
+  console.log(JSON.stringify(finalReport, null, 2));
 
 } catch (error) {
   console.error(error.name, error.message);

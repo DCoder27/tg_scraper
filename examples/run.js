@@ -1,17 +1,31 @@
+/**
+ * Example Test: 
+ * 
+ * node examples/run.js 
+ *      --channels indianexpress,ANI_News,WIONews 
+ *      --keywords "strike,missile,explosion"
+ *      --matchMode any 
+ *      --maxPages 20 
+ *      --maxResults 100
+ * 
+ */
+
+
 import { TelegramScraper } from "../src/index.js";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { MultiChannelResponse } from "../src/channel-reposne.js";
 
 function escapeCsv(value) {
   const text = String(value ?? "");
   return `"${text.replace(/"/g, '""')}"`;
 }
-
 async function exportToCsv(reportData, filename = "telegram-results.csv") {
-  const reports = Array.isArray(reportData)
-    ? reportData
-    : (reportData?.channelReports ?? reportData?.reports ?? []);
-
+  const reports = reportData?.channels
+    ? Object.values(reportData.channels)
+    : Array.isArray(reportData)
+      ? reportData
+      : (reportData?.channelReports ?? reportData?.reports ?? []);
   const headers = [
     "channel",
     "messageId",
@@ -140,6 +154,12 @@ async function main() {
     timeoutMs: 15000,
     maxRetries: 3,
   });
+  const response = new MultiChannelResponse({
+    keywords: config.keywords,
+    matchMode: config.matchMode,
+    maxPages: config.maxPages,
+    maxResults: config.maxResults,
+  });
 
   const report = {
     channels: config.channels,
@@ -161,11 +181,11 @@ async function main() {
   for (const channel of config.channels) {
     console.log(`\n========== CHANNEL: ${channel} ==========`);
 
-    const channelReport = {
-      channel,
-      searches: [],
-      results: new Map(),
-    };
+    // const channelReport = {
+    //   channel,
+    //   searches: [],
+    //   results: new Map(),
+    // };
 
     // Search every keyword against the current channel.
     for (const keyword of config.keywords) {
@@ -185,43 +205,12 @@ async function main() {
         report.totalPagesFetched += result.pagesFetched;
         report.totalPostsSeen += result.telegramPostsSeen;
 
-        channelReport.searches.push({
-          keyword,
-          pagesFetched: result.pagesFetched,
-          telegramPostsSeen: result.telegramPostsSeen,
-          matchingPosts: result.matchingPosts,
-          stopReason: result.stopReason,
-        });
-
-        // Merge results and deduplicate across keyword searches.
-        for (const post of result.results) {
-          const key = `${post.channel}:${post.messageId}`;
-
-          const existing = channelReport.results.get(key);
-
-          if (existing) {
-            existing.matchedKeywords = [
-              ...new Set([
-                ...existing.matchedKeywords,
-                ...post.matchedKeywords,
-              ]),
-            ];
-
-            existing.searchedQueries = [
-              ...new Set([...existing.searchedQueries, keyword]),
-            ];
-          } else {
-            channelReport.results.set(key, {
-              ...post,
-              searchedQueries: [keyword],
-            });
-          }
-        }
+        response.addSearchResult(channel, keyword, result);
 
         console.log(`[RESULT] ${keyword}: ${result.matchingPosts} matches`);
       } catch (error) {
         console.error(`[ERROR] ${channel} / ${keyword}:`, error.message);
-
+        response.addError(channel, keyword, error);
         report.errors.push({
           channel,
           keyword,
@@ -230,29 +219,28 @@ async function main() {
       }
     }
 
-    const results = [...channelReport.results.values()];
-
-    // Sort newest first.
-    results.sort((a, b) => {
-      return Date.parse(b.timestamp || 0) - Date.parse(a.timestamp || 0);
-    });
-
-    report.totalUniquePosts += results.length;
-
-    channelReport.matchingPosts = results.length;
-    channelReport.results = results;
-
-    report.channelReports.push(channelReport);
+    const channelResults =
+      response.getResponse().channels[channel.replace(/^@/, "").toLowerCase()];
 
     console.log(
-      `\n[CHANNEL COMPLETE] ${channel}: ${results.length} unique posts`,
+      `\n[CHANNEL COMPLETE] ${channel}: ${channelResults.matchingPosts} unique posts`,
     );
   }
 
+  const finalResponse = response.getResponse();
+
+  report.totalUniquePosts = Object.values(finalResponse.channels).reduce(
+    (total, channel) => total + channel.matchingPosts,
+    0,
+  );
+
+  report.totalChannels = finalResponse.totalChannels;
+
   console.log("\n========== FINAL REPORT ==========\n");
 
-  console.log(JSON.stringify(report, null, 2));
-  await exportToCsv(report);
+  console.log(JSON.stringify(finalResponse, null, 2));
+
+  await exportToCsv(finalResponse);
 }
 
 main().catch((error) => {

@@ -18,7 +18,7 @@ app.get("/health", (req, res) => {
 app.use("/api/search", searchRoutes);
 
 // Handle invalid routes
-app.use((req, res) => {
+app.use((_, res) => {
   res.status(404).json({
     success: false,
     message: "Route not found.",

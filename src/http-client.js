@@ -57,7 +57,7 @@ export class TelegramHttpClient {
 
   async getPage(channel, { query, before, signal, pageNumber = 1 } = {}) {
     const url = new URL(`https://t.me/s/${encodeURIComponent(channel)}`);
-
+    // console.log(query)
     if (query) {
       url.searchParams.set("q", query);
     }
@@ -65,6 +65,7 @@ export class TelegramHttpClient {
     if (before) {
       url.searchParams.set("before", String(before));
     }
+    // console.log(url)
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       await this.pace();
